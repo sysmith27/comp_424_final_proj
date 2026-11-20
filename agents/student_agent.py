@@ -15,7 +15,6 @@ class Timeout(Exception):
     pass
 
 
-
 #play a move that is known to be legal (came from get_valid_moves)
 def apply_unchecked(board, reserves, player, move):
     if move.src is None: #play a piece from the store
@@ -63,10 +62,16 @@ class StudentAgent(Agent):
         self.advanced_size_weights = (1, 2, 4)
         self.advanced_reserve_weights = (0, 1, 3)
 
-
     def evaluate(self, board, reserves, to_move):
-        #TODO
-        return 0.0
+        opponent = 3 - to_move
+
+        return self.evaluate_position(
+            board,
+            reserves,
+            to_move,
+            opponent,
+            to_move
+        )
 
     #return the new board after a move
     @staticmethod
@@ -114,7 +119,7 @@ class StudentAgent(Agent):
             return self.evaluate(board, reserves, player1)
 
         #Look up in transposition table
-        key = state_key(board, reserves, player1)
+        key = state_key(board, reserves, player1) + bytes([turn])
         original_alpha = alpha 
 
         pastPosMove = None #best past move found here
@@ -123,6 +128,7 @@ class StudentAgent(Agent):
         entry = self.pastPostions.get(key)
         if entry is not None:
             stored_depth, flag, stored_val, pastMove = entry
+            pastPosMove = pastMove
 
             # stored result should be searched as least as deep as we need now
             if stored_depth >= depth:
@@ -157,7 +163,7 @@ class StudentAgent(Agent):
                 val = -self.minimax(b, r, player2, player1, depth-1, -beta, -alpha, turn+1)
 
             if val > bestScore:
-                best = val
+                bestScore = val
                 bestMove = m
 
             alpha = max(alpha, val)
@@ -187,11 +193,11 @@ class StudentAgent(Agent):
         # helpers.get_valid_moves / check_winner already respect them; your own
         # move generator and evaluation function must too.
         # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
-        
+        self.numPositions = 0
+
         #What turn of the game are we at
         turn = 2 * self.n_calls + player - 1
         self.n_calls += 1
-        self.nodes = 0
 
         #Stop lookup table from running up memory
         if len(self.pastPostions) > 300_000:
@@ -199,63 +205,83 @@ class StudentAgent(Agent):
 
         moves = get_valid_moves(board, reserves, player)
 
+        if not moves:
+            return None
+
         #Root checks -> if a move wins right away play it, remove moves that lose right away
         safe = [] #stores moves that don't immediately lose
         for m in moves:
             b, r = self.after(board, reserves, player, m) #get coppied board
-            
             winner = check_winner(b, player)
+
             if winner == player: #if the move immediately wins return the winning move
                 return m
 
             if winner != opponent: #if the move does not immediately give the opponent a win add it to the safe list
                 safe.append(m)
 
-        root_moves = safe or moves #can't avoid loss if no safe moves exist
 
-        best_move = root_moves[0] #best move from the shallowest depth
+        if not safe:
+            return moves[0]
+
+        best_move = safe[0]
         prev_best = None
         depth = 1
-        try: #might raise timeout
-            while depth <= MAX_PLIES - turn: #continue searching while there are turns that are left
-                #alpha beta window
-                alpha = -float("inf")
-                beta = float("inf")
 
-                cur_best = None
-                cur_val = -float("inf")
-                ordered = list(root_moves) #copy of possible root moves
+        while depth <= MAX_PLIES - turn:
+            if time.perf_counter() >= self.stop - 0.05:
+                break
 
-                #do we have a best move from a previous depth
-                if prev_best is not None and prev_best in ordered:
-                    ordered.remove(prev_best) #remove it from current position
-                    ordered.insert(0, prev_best) #try promising moves first -> move it to beginning of list
+            alpha = -float("inf")
+            beta = float("inf")
 
+            cur_best = None
+            cur_val = -float("inf")
+
+            ordered = list(safe)
+
+            # prioritize best move from previous depth
+            if prev_best is not None and prev_best in ordered:
+                ordered.remove(prev_best)
+                ordered.insert(0, prev_best)
+
+            try:
                 for m in ordered:
-                    b, r = self.after(board, reserves, player, m) #simulate current move on coppied board
+                    if time.perf_counter() >= self.stop - 0.05:
+                        raise Timeout
 
-                    #search resulting position from the opponents perspective 
-                    val = -self.minimax(b, r, opponent, player, depth-1, -beta, -alpha, turn+1)
+                    b, r = self.after(board, reserves, player, m)
 
-                    if val > cur_val: #does this move have a better score than the curren best move
+                    # negate opponent's evaluation
+                    val = -self.minimax(
+                        b, r,
+                        opponent, player,
+                        depth - 1,
+                        -beta, -alpha,
+                        turn + 1
+                    )
+
+                    if val > cur_val:
                         cur_val = val
                         cur_best = m
 
                     alpha = max(alpha, val)
-                    best_move = cur_best
-                    prev_best = cur_best
 
-                    if abs(cur_val) >= WIN - MAX_PLIES: #check if serach found forced win or loss
-                        break #stop searched because outcome is determined
+            except Timeout:
+                pass
 
-                    depth += 1 #increase search depth for next iter
-        
-        except Timeout:
-            pass
+            # completed depth successfully
+            if cur_best is not None:
+                best_move = cur_best
+                prev_best = cur_best
+
+            # win doesn't need deeper search
+            if cur_val >= WIN - MAX_PLIES:
+                break
+
+            depth += 1
 
         return best_move
-
-        return random_move(board, reserves, player)
 
     
     # HEURISTIC SELECTOR
