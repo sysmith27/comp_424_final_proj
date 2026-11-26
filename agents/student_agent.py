@@ -7,9 +7,13 @@ from helpers import (Move, get_valid_moves, execute_move, check_winner,
 from constants import *
 import numpy as np
 import time
+#use OrderedDict to remove old positions from TT
+from collections import OrderedDict
 
 TIME_BUDGET = 1.6 #longest we can think per move
 WIN = 1_000_000
+# limit TT size, have commpared 256, 1024, 4096, 8192
+TT_CAPACITY = 8192 
 
 class Timeout(Exception):
     pass
@@ -39,7 +43,8 @@ class StudentAgent(Agent):
         self.n_calls = 0
 
         #Transposition table: memory of past positions that have been searched, if this position is reached again reuse the result
-        self.pastPostions = {}
+
+        self.pastPostions = OrderedDict()
 
         #time that we have to stop searching
         self.stop = 0.9
@@ -80,27 +85,102 @@ class StudentAgent(Agent):
         apply_unchecked(b, r, player, move)
         return b, r
 
-    #play every move a get a list of (move, new_board, new_reserves, and winner)
-    def children(self, board, reserves, player1, player2, moves, pastPositions_move):
-        output = [] #empty list for resulting positions
-        for m in moves:
-            b, r = self.after(board, reserves, player1, m)
+    #detect immediate winning replies within a deadline.
+    def opponent_can_win_next(self, board, reserves, opponent, deadline):
+        replies = get_valid_moves(board, reserves, opponent)
 
+        for reply in replies:
+            if time.perf_counter() >= deadline:
+                return None  #when not enough time to check all replies
+
+            next_board, next_reserves = self.after(
+                board, reserves, opponent, reply
+            )
+
+            if check_winner(next_board, opponent) == opponent:
+                return True
+
+        return False
+
+    #lightweight move-ordering heuristic, separate from evaluation.
+    def quick_order_score(self, board, player, opponent):
+        owners, _ = top_view(board)
+        weights = (0, 1, 5, 25, 100)
+        score = 0
+        for line in LINES[WIN_LENGTH]:
+            cells = [int(owners[r, c]) for r, c in line]
+            if OBSTACLE in cells:
+                continue
+            own = cells.count(player)
+            enemy = cells.count(opponent)
+            if enemy == 0:
+                score += weights[own]
+            if own == 0:
+                score -= weights[enemy]
+        return score
+
+    #play every move a get a list of (move, new_board, new_reserves, and winner)
+    #search winning moves first, then TT move and other good moves
+    def children(self, board, reserves, player1, player2,
+                 moves, pastPositions_move):
+        """Generate each child once, then prioritize winning/TT/strong moves."""
+        output = [] #empty list for resulting positions
+
+        for m in moves:
+            # check time before making each child
+            if time.perf_counter() >= self.stop:
+                raise Timeout
+
+            b, r = self.after(board, reserves, player1, m)
             #get the winner given the current board
             winner = check_winner(b, player1)
             output.append((m, b, r, winner))
 
-        #past position's best move goes first and all others get moved back 
-        if pastPositions_move is not None:
-            output.sort(key=lambda c: 0 if c[0] == pastPositions_move else 1)
+        scored = []
 
-        return output
+        for m, b, r, winner in output:
+            # check time when ordering moves
+            now = time.perf_counter()
+
+            if now >= self.stop:
+                raise Timeout
+
+            if winner == player1:
+                priority = (3, 0)
+
+            elif winner == player2:
+                priority = (0, 0)
+
+            #past position's best move goes first and all others get moved back 
+            #put TT move after winning moves
+            elif pastPositions_move is not None and m == pastPositions_move:
+                priority = (2, 0)
+
+            else:
+                if now < self.stop - 0.12:
+                    score = self.quick_order_score(
+                        b, player1, player2
+                    )
+                else:
+                    score = 0
+
+                priority = (1, score)
+
+            scored.append((priority, (m, b, r, winner)))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        if time.perf_counter() >= self.stop:
+            raise Timeout
+
+        return [child for _, child in scored]
 
     def minimax(self, board, reserves, player1, player2, depth, alpha, beta, turn):
         self.numPositions += 1 #increase positions visited
 
         #occasionally check clock and if we are out of time abandon search
-        if (self.numPositions & 63) == 0 and time.perf_counter() > self.stop:
+        #check time every 8 nodes instead of 64
+        if (self.numPositions & 7) == 0 and time.perf_counter() >= self.stop:
             raise Timeout
 
         #Reach turn cap with no winner
@@ -120,19 +200,26 @@ class StudentAgent(Agent):
 
         #Look up in transposition table
         key = state_key(board, reserves, player1) + bytes([turn])
-        original_alpha = alpha 
+        original_alpha = alpha
+        #save original alpha and beta to decide TT flag
+        original_beta = beta
 
         pastPosMove = None #best past move found here
 
         #is the position already in the table
+        #move used position to the end
         entry = self.pastPostions.get(key)
         if entry is not None:
+
+            self.pastPostions.move_to_end(key)  # move used position to the end
             stored_depth, flag, stored_val, pastMove = entry
             pastPosMove = pastMove
 
             # stored result should be searched as least as deep as we need now
             if stored_depth >= depth:
+
                 if flag == 0: # stored score is exact so return previously calculted score
+
                     return stored_val
 
                 if flag == 1: #store score is a lower bound
@@ -142,6 +229,7 @@ class StudentAgent(Agent):
                     beta = min(beta, stored_val)
 
                 if alpha >= beta: 
+
                     return stored_val
 
         children = self.children(board, reserves, player1, player2, moves, pastPosMove)
@@ -173,11 +261,21 @@ class StudentAgent(Agent):
         # record what type of result this was for future use
         if bestScore <= original_alpha: #nothing beats alpha (upper bound)
             flag = 2
-        elif bestScore >= beta: #we cutt off (lower bound)
+        elif bestScore >= original_beta: #we cutt off (lower bound)
             flag = 1
         else: #inside the window
             flag = 0
-        self.pastPostions[key] = (depth, flag, bestScore, bestMove)
+        #Stop lookup table from running up memory
+        #keep deeper results and remove least recently used position if TT is full
+        old = self.pastPostions.get(key)
+        if old is None or depth >= old[0]:
+            self.pastPostions[key] = (depth, flag, bestScore, bestMove)
+            self.pastPostions.move_to_end(key)
+
+            # remove least recently used position if TT is full
+            if len(self.pastPostions) > TT_CAPACITY:
+                self.pastPostions.popitem(last=False)
+
         return bestScore
 
     def step(self, board, reserves, player, opponent):
@@ -199,10 +297,6 @@ class StudentAgent(Agent):
         turn = 2 * self.n_calls + player - 1
         self.n_calls += 1
 
-        #Stop lookup table from running up memory
-        if len(self.pastPostions) > 300_000:
-            self.pastPostions.clear()
-
         moves = get_valid_moves(board, reserves, player)
 
         if not moves:
@@ -210,7 +304,13 @@ class StudentAgent(Agent):
 
         #Root checks -> if a move wins right away play it, remove moves that lose right away
         safe = [] #stores moves that don't immediately lose
+
         for m in moves:
+
+            #check time while checking root moves
+            if time.perf_counter() >= self.stop - 0.05:
+                return safe[0] if safe else moves[0]
+
             b, r = self.after(board, reserves, player, m) #get coppied board
             winner = check_winner(b, player)
 
@@ -223,6 +323,44 @@ class StudentAgent(Agent):
 
         if not safe:
             return moves[0]
+
+        #remove moves that let opponent win next turn if other moves exist
+        #check if opponent can win after each of our moves
+        #use at most 0.25 seconds for this check
+        tactical_deadline = min(
+            time.perf_counter() + 0.25,
+            self.stop - 0.15,
+        )
+
+        confirmed_safe = []
+        known_losing = []
+        unknown = []
+
+        for i, m in enumerate(safe):
+            if time.perf_counter() >= tactical_deadline:
+                unknown.extend(safe[i:])
+                break
+
+            b, r = self.after(board, reserves, player, m)
+            result = self.opponent_can_win_next(
+                b, r, opponent, tactical_deadline
+            )
+
+            if result is False:
+                confirmed_safe.append(m)
+            elif result is True:
+                known_losing.append(m)
+            else:
+                unknown.append(m)
+
+        # remove known losing moves if having other choices
+        # still search moves that we did not finish checking
+        if confirmed_safe:
+            safe = confirmed_safe + unknown
+        elif unknown:
+            safe = unknown
+        else:
+            safe = known_losing
 
         best_move = safe[0]
         prev_best = None
@@ -245,6 +383,8 @@ class StudentAgent(Agent):
                 ordered.remove(prev_best)
                 ordered.insert(0, prev_best)
 
+            #only use result if we finish searching the whole depth
+            finished_depth = True
             try:
                 for m in ordered:
                     if time.perf_counter() >= self.stop - 0.05:
@@ -268,9 +408,12 @@ class StudentAgent(Agent):
                     alpha = max(alpha, val)
 
             except Timeout:
-                pass
+                finished_depth = False
 
             # completed depth successfully
+            # only use new result if all root moves are searched
+            if not finished_depth:
+                break
             if cur_best is not None:
                 best_move = cur_best
                 prev_best = cur_best
@@ -283,7 +426,6 @@ class StudentAgent(Agent):
 
         return best_move
 
-    
     # HEURISTIC SELECTOR
     def evaluate_position(self, board, reserves, player, opponent, to_move):
         if self.heuristic_version == "original":
