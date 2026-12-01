@@ -43,7 +43,6 @@ class StudentAgent(Agent):
         self.n_calls = 0
 
         #Transposition table: memory of past positions that have been searched, if this position is reached again reuse the result
-
         self.pastPostions = OrderedDict()
 
         #time that we have to stop searching
@@ -66,6 +65,18 @@ class StudentAgent(Agent):
         self.advanced_line_weights = (0, 2, 12, 90, 0)
         self.advanced_size_weights = (1, 2, 4)
         self.advanced_reserve_weights = (0, 1, 3)
+
+        # Killer moves: moves that caused a beta cutoff at a particular turn.
+        # Keep the two most recently successful killer moves per turn.
+        self.killer_moves = {}
+
+        # History scores: moves that repeatedly cause cutoffs get higher priority.
+        self.history_scores = {}
+
+    @staticmethod
+    def move_key(move):
+        """Create a hashable representation of a move."""
+        return (move.src, move.dest, move.size)
 
     def evaluate(self, board, reserves, to_move):
         opponent = 3 - to_move
@@ -121,50 +132,74 @@ class StudentAgent(Agent):
 
     #play every move a get a list of (move, new_board, new_reserves, and winner)
     #search winning moves first, then TT move and other good moves
+    
     def children(self, board, reserves, player1, player2,
-                 moves, pastPositions_move):
-        """Generate each child once, then prioritize winning/TT/strong moves."""
-        output = [] #empty list for resulting positions
+                moves, pastPositions_move, turn):
+        """Generate children and order promising moves first."""
+
+        output = []
 
         for m in moves:
-            # check time before making each child
             if time.perf_counter() >= self.stop:
                 raise Timeout
 
             b, r = self.after(board, reserves, player1, m)
-            #get the winner given the current board
             winner = check_winner(b, player1)
+
             output.append((m, b, r, winner))
 
         scored = []
 
+        # Get the two killer moves stored for this turn.
+        killers = self.killer_moves.get(turn, [])
+
         for m, b, r, winner in output:
-            # check time when ordering moves
             now = time.perf_counter()
 
             if now >= self.stop:
                 raise Timeout
 
+            key = self.move_key(m)
+
+            # 1. Immediate winning moves always go first.
             if winner == player1:
-                priority = (3, 0)
+                priority = (4, 0, 0)
 
+            # 2. Moves that immediately lose go last.
             elif winner == player2:
-                priority = (0, 0)
+                priority = (0, 0, 0)
 
-            #past position's best move goes first and all others get moved back 
-            #put TT move after winning moves
+            # 3. Transposition-table move.
             elif pastPositions_move is not None and m == pastPositions_move:
-                priority = (2, 0)
+                priority = (3, 0, 0)
 
             else:
+                # 4. Killer move priority.
+                killer_rank = 0
+
+                if len(killers) > 0 and key == killers[0]:
+                    killer_rank = 2
+                elif len(killers) > 1 and key == killers[1]:
+                    killer_rank = 1
+
+                # 5. History score.
+                history = self.history_scores.get(
+                    (player1, key), 0
+                )
+
+                # 6. Positional score.
                 if now < self.stop - 0.12:
-                    score = self.quick_order_score(
+                    positional = self.quick_order_score(
                         b, player1, player2
                     )
                 else:
-                    score = 0
+                    positional = 0
 
-                priority = (1, score)
+                # Killer moves are prioritized over ordinary moves.
+                if killer_rank > 0:
+                    priority = (2, killer_rank, history)
+                else:
+                    priority = (1, positional, history)
 
             scored.append((priority, (m, b, r, winner)))
 
@@ -174,6 +209,7 @@ class StudentAgent(Agent):
             raise Timeout
 
         return [child for _, child in scored]
+
 
     def minimax(self, board, reserves, player1, player2, depth, alpha, beta, turn):
         self.numPositions += 1 #increase positions visited
@@ -232,11 +268,11 @@ class StudentAgent(Agent):
 
                     return stored_val
 
-        children = self.children(board, reserves, player1, player2, moves, pastPosMove)
-
-        bestScore = -float("inf") #best scor and move found so far
+        bestScore = -float("inf")
         bestMove = None
+        children = self.children(board, reserves, player1, player2, moves, pastPosMove, turn)
 
+        # Children are generated one at a time as the search needs them.
         for m, b, r, w in children:
             #Check if any move immediately wins
             if w == player1:
@@ -255,7 +291,26 @@ class StudentAgent(Agent):
                 bestMove = m
 
             alpha = max(alpha, val)
-            if alpha >= beta: #beta cuttofff
+            if alpha >= beta:
+                # This move caused a beta cutoff, so remember it.
+                key_move = self.move_key(m)
+
+                killers = self.killer_moves.setdefault(turn, [])
+
+                # Keep the two most recently successful killer moves.
+                if key_move not in killers:
+                    killers.insert(0, key_move)
+
+                self.killer_moves[turn] = killers[:2]
+
+                # Reward moves that cause cutoffs.
+                history_key = (player1, key_move)
+
+                self.history_scores[history_key] = min(
+                    1_000_000,
+                    self.history_scores.get(history_key, 0) + depth * depth
+                )
+
                 break
 
         # record what type of result this was for future use
@@ -292,6 +347,7 @@ class StudentAgent(Agent):
         # move generator and evaluation function must too.
         # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
         self.numPositions = 0
+        self.killer_moves = {}
 
         #What turn of the game are we at
         turn = 2 * self.n_calls + player - 1
