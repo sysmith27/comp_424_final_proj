@@ -51,20 +51,10 @@ class StudentAgent(Agent):
         #num of positions visitied in a specific move
         self.numPositions = 0
 
-        ### HEURISTIC SECTION
-
-        # select heuristic version
-        self.heuristic_version = "advanced"
-
-        # OG heuristic weights
-        self.original_line_weights = (0, 2, 12, 100, 2000)
-        self.original_size_weights = (1, 3, 7)
-        self.original_reserve_weights = (0, 1, 2)
-
-        # advanced heuristic weights
-        self.advanced_line_weights = (0, 2, 12, 90, 0)
-        self.advanced_size_weights = (1, 2, 4)
-        self.advanced_reserve_weights = (0, 1, 3)
+        # heuristic weights
+        self.line_weights = (0, 2, 12, 90, 0)
+        self.size_weights = (1, 2, 4)
+        self.reserve_weights = (0, 1, 3)
 
         # Killer moves: moves that caused a beta cutoff at a particular turn.
         # Keep the two most recently successful killer moves per turn.
@@ -80,14 +70,7 @@ class StudentAgent(Agent):
 
     def evaluate(self, board, reserves, to_move):
         opponent = 3 - to_move
-
-        return self.evaluate_position(
-            board,
-            reserves,
-            to_move,
-            opponent,
-            to_move
-        )
+        return self.evaluate_position(board, reserves, to_move, opponent, to_move)
 
     #return the new board after a move
     @staticmethod
@@ -104,9 +87,7 @@ class StudentAgent(Agent):
             if time.perf_counter() >= deadline:
                 return None  #when not enough time to check all replies
 
-            next_board, next_reserves = self.after(
-                board, reserves, opponent, reply
-            )
+            next_board, next_reserves = self.after(board, reserves, opponent, reply)
 
             if check_winner(next_board, opponent) == opponent:
                 return True
@@ -482,134 +463,64 @@ class StudentAgent(Agent):
 
         return best_move
 
-    # HEURISTIC SELECTOR
-    def evaluate_position(self, board, reserves, player, opponent, to_move):
-        if self.heuristic_version == "original":
-            return self.evaluate_original(board, reserves, player, opponent)
-        
-        return self.evaluate_advanced(board, reserves, player, opponent, to_move)
+    # HEURISTIC HELPERS
+    # find largest reserve piece
+    def get_max_reserve(self, reserves, player):
+        largest = -1
 
-    # VERSION 1: OG HEURISTIC
-    def evaluate_original(self, board, reserves, player, opponent):
-        owners, sizes = top_view(board)
-        scores = {player: 0, opponent: 0}
+        for size in range(NUM_SIZES):
+            if reserves[player, size] > 0:
+                largest = size
 
-        # feature 1: potential of winning line
-        # feature 2: the basic reserve gobbling threats
-        for line in LINES[WIN_LENGTH]:
-            cells = [int(owners[r, c]) for r, c in line]
-            if OBSTACLE in cells:
-                continue
+        return largest
 
-            for p, q in ((player, opponent), (opponent, player)):
-                own = cells.count(p)
-                enemy = cells.count(q)
-
-                if enemy == 0:
-                    scores[p] += self.original_line_weights[own]
-
-                elif own == WIN_LENGTH - 1 and enemy == 1:
-
-                    index = cells.index(q)
-                    r, c = line[index]
-                    target_size = int(sizes[r, c])
-
-                    can_cover = any(
-                        reserves[p, s] > 0
-                        for s in range(
-                            target_size + 1,
-                            NUM_SIZES
-                        )
-                    )
-
-                    if can_cover:
-                        scores[p] += 150
-
-        # feature 3: piece sizes
-        for r in range(BOARD_SIZE):
-            for c in range(BOARD_SIZE):
-
-                owner = int(owners[r, c])
-
-                if owner in (player, opponent):
-                    size = int(sizes[r, c])
-                    scores[owner] += (
-                        self.original_size_weights[size]
-                    )
-
-        # feature 4: remaining reserves
-        for p in (player, opponent):
-            for size in range(NUM_SIZES):
-                scores[p] += (
-                    self.original_reserve_weights[size]
-                    * int(reserves[p, size])
-                )
-
-        return scores[player] - scores[opponent]
-
-    # ADVANCED HELPER 1: LARGEST RESERVE PIECE
-    def _max_reserve(self, reserves, player):
-
-        return max(
-            (
-                size for size in range(NUM_SIZES)
-                if reserves[player, size] > 0
-            ),
-            default=-1
-        )
-
-    # ADVANCED HELPER 2: LARGEST MOVABLE PIECE
-    def _max_mobile(self, owners, sizes, player, excluded=()):
+    # find largest movable piece
+    def get_max_movable(self, owners, sizes, player, excluded=()):
         if not ALLOW_MOVES:
             return -1
 
-        return max(
-            (
-                int(sizes[r, c])
-                for r in range(BOARD_SIZE)
-                for c in range(BOARD_SIZE)
-                if (r, c) not in excluded
-                and owners[r, c] == player
-            ),
-            default=-1
-        )
+        largest = -1
+        for r in range(BOARD_SIZE):
+            for c in range(BOARD_SIZE):
+                if (r, c) not in excluded and owners[r, c] == player:
+                    largest = max(largest, int(sizes[r, c]))
 
-    # ADVANCED HELPER 3: THREAT SCORING
-    def _threat_profile(self, owners, sizes, reserves, player, valid_lines):
+        return largest
+
+    # threat scoring
+    def get_threat(self, owners, sizes, reserves, player, valid_lines):
         opponent = 3 - player
 
-        my_reserve = self._max_reserve(reserves, player)
-        their_reserve = self._max_reserve(
-            reserves, opponent
-        )
-        their_mobile = self._max_mobile(
-            owners, sizes, opponent
-        )
+        my_reserve = self.get_max_reserve(reserves, player)
+        their_reserve = self.get_max_reserve(reserves, opponent)
+        their_movable = self.get_max_movable(owners, sizes, opponent)
 
         scores_by_target = {}
         reserve_wins = set()
 
+
         for line in valid_lines:
-            owned = [(r, c) for r, c in line
-                if owners[r, c] == player
-            ]
+            owned = []
+            for r, c in line:
+                if owners[r, c] == player:
+                    owned.append((r, c))
 
             # exactly one square remaining
             if len(owned) != WIN_LENGTH - 1:
                 continue
 
-            gap = next(
-                (r, c) for r, c in line
-                if owners[r, c] != player
-            )
+            for r, c in line:
+                if owners[r, c] != player:
+                    gap = (r, c)
+                    break
 
             gap_size = int(sizes[gap])
 
             # moving a piece already in this line would destroy the existing threat.
-            my_mobile = self._max_mobile(owners, sizes, player, line)
-            max_attack_size = max(my_reserve, my_mobile)
+            my_movable = self.get_max_movable(owners, sizes, player, line)
+            max_attack_size = max(my_reserve, my_movable)
 
-            # No available piece can fill the gap
+            # no available piece can fill the gap
             if max_attack_size <= gap_size:
                 continue
 
@@ -618,149 +529,128 @@ class StudentAgent(Agent):
             if from_reserve:
                 reserve_wins.add(gap)
 
-            # Defense 1:
-            # Can the opponent cover our existing pieces?
-            can_cover_anchor = any(
-                max(their_reserve, their_mobile) > int(sizes[r, c])
-                for r, c in owned
-            )
+            # defense 1: can the opponent cover our existing pieces?
+            can_cover_anchor = False
+            their_largest = max(their_reserve, their_movable)
 
-            # Defense 2:
-            # Can the opponent seal the missing square?
-            their_gap_size = max(
-                their_reserve,
-                self._max_mobile(
-                    owners, sizes, opponent, (gap,)
-                )
-            )
+            for r, c in owned:
+                if their_largest > int(sizes[r, c]):
+                    can_cover_anchor = True
+                    break
 
-            can_seal_gap = (
-                their_gap_size > gap_size
-                and their_gap_size >= max_attack_size
-            )
+            # defense 2: can the opponent seal the missing square?
+            their_movable_gap = self.get_max_movable(owners, sizes, opponent, (gap,))
+            their_gap_size = max(their_reserve, their_movable_gap)
 
-            defendable = (
-                can_cover_anchor or can_seal_gap
-            )
+            can_seal_gap = (their_gap_size > gap_size
+                            and their_gap_size >= max_attack_size)
 
-            # Assign threat value
+            defendable = can_cover_anchor or can_seal_gap
+
+            # assign threat value
             if from_reserve:
-                points = 70 if defendable else 150
+                if defendable:
+                    points = 70
+                else:
+                    points = 150
             else:
-                points = 40 if defendable else 100
+                if defendable:
+                    points = 40
+                else:
+                    points = 100
 
-            # Only count each target once
-            scores_by_target[gap] = max(
-                scores_by_target.get(gap, 0),
-                points
-            )
+            # only keep the highest score for each target
+            if points > scores_by_target.get(gap, 0):
+                scores_by_target[gap] = points
 
-        # Reward multiple distinct threats
+        # reward multiple distinct threats
         score = sum(scores_by_target.values())
-        score += 40 * max(
-            0, len(scores_by_target) - 1
-        )
+        if len(scores_by_target) > 1:
+            score += 40 * (len(scores_by_target) - 1)
 
         return score, reserve_wins
 
-    # VERSION 2: ADVANCED HEURISTIC
-    def evaluate_advanced(self, board, reserves, player, opponent, to_move):
+    # heuristic evaluator
+    def evaluate_position(self, board, reserves, player, opponent, to_move):
         owners, sizes = top_view(board)
 
-        valid_lines = [
-            line for line in LINES[WIN_LENGTH]
-            if all(
-                owners[r, c] != OBSTACLE
-                for r, c in line
-            )
-        ]
+        # find all winning lines without obstacles
+        valid_lines = []
+
+        for line in LINES[WIN_LENGTH]:
+            blocked = False
+
+            for r, c in line:
+                if owners[r, c] == OBSTACLE:
+                    blocked = True
+                    break
+
+            if not blocked:
+                valid_lines.append(line)
 
         scores = {player: 0, opponent: 0}
         reserve_threats = {}
 
         for p, q in ((player, opponent), (opponent, player)):
-
-            # Feature 1: Open winning-line potential
+            # F1: open winning-line potential
             for line in valid_lines:
+                own = 0
+                enemy = 0
 
-                own = sum(
-                    owners[r, c] == p for r, c in line
-                )
-
-                enemy = sum(
-                    owners[r, c] == q for r, c in line
-                )
+                for r, c in line:
+                    if owners[r, c] == p:
+                        own += 1
+                    elif owners[r, c] == q:
+                        enemy += 1
 
                 if enemy == 0 and own < WIN_LENGTH:
-                    scores[p] += (
-                        self.advanced_line_weights[own]
-                    )
+                    scores[p] += self.line_weights[own]
 
-            # Feature 2: Defendable threats and forks
-            threat_points, reserve_threats[p] = (
-                self._threat_profile(
-                    owners, sizes, reserves, p,
-                    valid_lines
-                )
+            # F2: defendable threats 
+            threat_points, reserve_threats[p] = self.get_threat(
+                owners, sizes, reserves, p, valid_lines
             )
 
             scores[p] += threat_points
 
-            # Feature 3: Strategic board control
+            # F3: board control
             for r in range(BOARD_SIZE):
                 for c in range(BOARD_SIZE):
 
                     if owners[r, c] != p:
                         continue
 
-                    # Count useful winning lines that
-                    # are not blocked by an enemy large.
-                    useful_lines = sum(
-                        (r, c) in line
-                        and not any(
-                            owners[rr, cc] == q
-                            and sizes[rr, cc] == LARGE
-                            for rr, cc in line
-                        )
-                        for line in valid_lines
-                    )
+                    useful_lines = 0
+                    # count lines containing this piece
+                    for line in valid_lines:
+                        if (r, c) not in line:
+                            continue
+
+                        # check if an enemy large piece blocks the line
+                        blocked = False
+
+                        for rr, cc in line:
+                            if owners[rr, cc] == q and sizes[rr, cc] == LARGE:
+                                blocked = True
+                                break
+
+                        if not blocked:
+                            useful_lines += 1
 
                     size = int(sizes[r, c])
+                    scores[p] += self.size_weights[size] * useful_lines
 
-                    scores[p] += (
-                        self.advanced_size_weights[size]
-                        * useful_lines
-                    )
-
-            # Feature 4: Remaining reserves
+            # F4: remaining reserves
             for size in range(NUM_SIZES):
-                scores[p] += (
-                    self.advanced_reserve_weights[size]
-                    * int(reserves[p, size])
-                )
+                scores[p] += self.reserve_weights[size] * int(reserves[p, size])
 
-        # Combine scores
+        # combine scores
         value = scores[player] - scores[opponent]
 
-        # Feature 5: Turn-aware immediate threats
+        # F5: immediate threats
         if to_move == player and reserve_threats[player]:
             value += 10000
-
-        elif (
-            to_move == opponent
-            and reserve_threats[opponent]
-        ):
+        elif to_move == opponent and reserve_threats[opponent]:
             value -= 10000
 
         return value
-
-    # OPTIONAL: EXACT IMMEDIATE WIN DETECTOR
-    def find_immediate_winning_move(self, board, reserves, player):
-
-        for move in get_valid_moves(board, reserves, player):
-            next_board, next_reserves = copy_state(board, reserves)
-            execute_move(next_board, next_reserves, player, move)
-            if check_winner(next_board, player) == player:
-                return move
-
-        return None
