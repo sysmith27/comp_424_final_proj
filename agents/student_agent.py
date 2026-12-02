@@ -65,6 +65,9 @@ class StudentAgent(Agent):
         # F4: remaining reserves
         self.reserve_weights = (0, 2, 6)
 
+        # cache valid winning lines
+        self.valid_lines_cache = {}
+
         # Killer moves: moves that caused a beta cutoff at a particular turn.
         # Keep the two most recently successful killer moves per turn.
         self.killer_moves = {}
@@ -472,7 +475,36 @@ class StudentAgent(Agent):
 
         return best_move
 
-    # HEURISTIC HELPERS
+    # HEURISTIC SECTION
+    # collect movable pieces for both players
+    def get_movable_pieces(self, owners, sizes):
+        movable = {1: [], 2: []}
+
+        if ALLOW_MOVES:
+            for r in range(BOARD_SIZE):
+                for c in range(BOARD_SIZE):
+                    p = int(owners[r, c])
+
+                    if p in movable:
+                        movable[p].append((int(sizes[r, c]), (r, c)))
+        return movable
+
+    # find and cache winning lines without obstacles
+    def get_valid_lines(self, owners):
+        r, c = np.argwhere(owners == OBSTACLE)[0]
+        obstacle = (int(r), int(c))
+
+        if obstacle not in self.valid_lines_cache:
+            valid_lines = []
+
+            for line in LINES[WIN_LENGTH]:
+                if obstacle not in line:
+                    valid_lines.append(line)
+
+            self.valid_lines_cache[obstacle] = valid_lines
+
+        return self.valid_lines_cache[obstacle]
+    
     # find largest reserve piece
     def get_max_reserve(self, reserves, player):
         largest = -1
@@ -483,27 +515,24 @@ class StudentAgent(Agent):
 
         return largest
 
-    # find largest movable piece
-    def get_max_movable(self, owners, sizes, player, excluded=()):
-        if not ALLOW_MOVES:
-            return -1
-
+    # find largest movable piece outside excluded squares
+    def get_max_movable(self, movable, player, excluded=()):
         largest = -1
-        for r in range(BOARD_SIZE):
-            for c in range(BOARD_SIZE):
-                if (r, c) not in excluded and owners[r, c] == player:
-                    largest = max(largest, int(sizes[r, c]))
+
+        for size, position in movable[player]:
+            if position not in excluded:
+                largest = max(largest, size)
 
         return largest
 
     # threat scoring
-    def get_threat(self, owners, sizes, reserves, player, valid_lines):
+    def get_threat(self, owners, sizes, reserves, player, valid_lines, movable, max_reserves):
         opponent = 3 - player
 
-        my_reserve = self.get_max_reserve(reserves, player)
-        their_reserve = self.get_max_reserve(reserves, opponent)
-        their_movable = self.get_max_movable(owners, sizes, opponent)
-
+        my_reserve = max_reserves[player]
+        their_reserve = max_reserves[opponent]
+        their_movable = self.get_max_movable(movable, opponent)
+        
         scores_by_target = {}
         reserve_wins = set()
 
@@ -526,7 +555,7 @@ class StudentAgent(Agent):
             gap_size = int(sizes[gap])
 
             # moving a piece already in this line would destroy the existing threat.
-            my_movable = self.get_max_movable(owners, sizes, player, line)
+            my_movable = self.get_max_movable(movable, player, line)
             max_attack_size = max(my_reserve, my_movable)
 
             # no available piece can fill the gap
@@ -548,7 +577,7 @@ class StudentAgent(Agent):
                     break
 
             # defense 2: can the opponent seal the missing square?
-            their_movable_gap = self.get_max_movable(owners, sizes, opponent, (gap,))
+            their_movable_gap = self.get_max_movable(movable, opponent, (gap,))
             their_gap_size = max(their_reserve, their_movable_gap)
 
             can_seal_gap = (their_gap_size > gap_size
@@ -582,27 +611,18 @@ class StudentAgent(Agent):
     # heuristic evaluator
     def evaluate_position(self, board, reserves, player, opponent, to_move):
         owners, sizes = top_view(board)
-
-        # find all winning lines without obstacles
-        valid_lines = []
-
-        for line in LINES[WIN_LENGTH]:
-            blocked = False
-
-            for r, c in line:
-                if owners[r, c] == OBSTACLE:
-                    blocked = True
-                    break
-
-            if not blocked:
-                valid_lines.append(line)
-
+        valid_lines = self.get_valid_lines(owners) # retrieve from cache
+        movable = self.get_movable_pieces(owners, sizes)
+        max_reserves = {
+            player: self.get_max_reserve(reserves, player),
+            opponent: self.get_max_reserve(reserves, opponent)
+        }
         scores = {player: 0, opponent: 0}
         reserve_threats = {}
 
         for p, q in ((player, opponent), (opponent, player)):
             # F1: open and recoverable winning-line potential
-            largest_reserve = self.get_max_reserve(reserves, p)
+            largest_reserve = max_reserves[p]
 
             for line in valid_lines:
                 own = 0
@@ -623,11 +643,9 @@ class StudentAgent(Agent):
                 elif (own == WIN_LENGTH - 2 and enemy == 1 and largest_reserve > enemy_size):
                     scores[p] += self.recoverable_weight
 
-            # F2: defendable threats 
+            # F2: defendable threats
             threat_points, reserve_threats[p] = self.get_threat(
-                owners, sizes, reserves, p, valid_lines
-            )
-
+                owners, sizes, reserves, p, valid_lines, movable, max_reserves)
             scores[p] += threat_points
 
             # F3: board control
