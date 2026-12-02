@@ -51,10 +51,19 @@ class StudentAgent(Agent):
         #num of positions visitied in a specific move
         self.numPositions = 0
 
-        # heuristic weights
+        # F1: winning-line potential
         self.line_weights = (0, 2, 12, 90, 0)
+        self.recoverable_weight = 3
+
+        # F2: threats and forks
+        self.threat_weights = (70, 150, 40, 100)
+        self.fork_weight = 40
+
+        # F3: board control
         self.size_weights = (1, 2, 4)
-        self.reserve_weights = (0, 1, 3)
+
+        # F4: remaining reserves
+        self.reserve_weights = (0, 2, 6)
 
         # Killer moves: moves that caused a beta cutoff at a particular turn.
         # Keep the two most recently successful killer moves per turn.
@@ -550,14 +559,14 @@ class StudentAgent(Agent):
             # assign threat value
             if from_reserve:
                 if defendable:
-                    points = 70
+                    points = self.threat_weights[0]
                 else:
-                    points = 150
+                    points = self.threat_weights[1]
             else:
                 if defendable:
-                    points = 40
+                    points = self.threat_weights[2]
                 else:
-                    points = 100
+                    points = self.threat_weights[3]
 
             # only keep the highest score for each target
             if points > scores_by_target.get(gap, 0):
@@ -566,7 +575,7 @@ class StudentAgent(Agent):
         # reward multiple distinct threats
         score = sum(scores_by_target.values())
         if len(scores_by_target) > 1:
-            score += 40 * (len(scores_by_target) - 1)
+            score += self.fork_weight * (len(scores_by_target) - 1)
 
         return score, reserve_wins
 
@@ -592,19 +601,27 @@ class StudentAgent(Agent):
         reserve_threats = {}
 
         for p, q in ((player, opponent), (opponent, player)):
-            # F1: open winning-line potential
+            # F1: open and recoverable winning-line potential
+            largest_reserve = self.get_max_reserve(reserves, p)
+
             for line in valid_lines:
                 own = 0
                 enemy = 0
+                enemy_size = -1
 
                 for r, c in line:
                     if owners[r, c] == p:
                         own += 1
                     elif owners[r, c] == q:
                         enemy += 1
+                        enemy_size = max(enemy_size, int(sizes[r, c]))
 
+                # completely open line
                 if enemy == 0 and own < WIN_LENGTH:
                     scores[p] += self.line_weights[own]
+                # a recoverable line
+                elif (own == WIN_LENGTH - 2 and enemy == 1 and largest_reserve > enemy_size):
+                    scores[p] += self.recoverable_weight
 
             # F2: defendable threats 
             threat_points, reserve_threats[p] = self.get_threat(
