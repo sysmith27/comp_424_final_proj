@@ -7,6 +7,7 @@ from helpers import (Move, get_valid_moves, execute_move, check_winner,
 from constants import *
 import numpy as np
 import time
+
 #use OrderedDict to remove old positions from TT
 from collections import OrderedDict
 
@@ -68,16 +69,15 @@ class StudentAgent(Agent):
         # cache valid winning lines
         self.valid_lines_cache = {}
 
-        # Killer moves: moves that caused a beta cutoff at a particular turn.
-        # Keep the two most recently successful killer moves per turn.
+        #moves that caused a beta cutoff at a particular turn -> keep the two most recently successful killer moves per turn.
         self.killer_moves = {}
 
-        # History scores: moves that repeatedly cause cutoffs get higher priority.
+        #moves that repeatedly cause cutoffs get higher priority
         self.history_scores = {}
 
     @staticmethod
     def move_key(move):
-        """Create a hashable representation of a move."""
+        #hashable representation of a move
         return (move.src, move.dest, move.size)
 
     def evaluate(self, board, reserves, to_move):
@@ -124,14 +124,11 @@ class StudentAgent(Agent):
         return score
 
     #play every move a get a list of (move, new_board, new_reserves, and winner)
-    #search winning moves first, then TT move and other good moves
-    
-    def children(self, board, reserves, player1, player2,
-                moves, pastPositions_move, turn):
-        """Generate children and order promising moves first."""
+    def children(self, board, reserves, player1, player2, moves, pastPositions_move, turn):
 
         output = []
 
+        #search winning moves first, then TT move and other good moves
         for m in moves:
             if time.perf_counter() >= self.stop:
                 raise Timeout
@@ -143,7 +140,7 @@ class StudentAgent(Agent):
 
         scored = []
 
-        # Get the two killer moves stored for this turn.
+        #get the two killer moves
         killers = self.killer_moves.get(turn, [])
 
         for m, b, r, winner in output:
@@ -154,43 +151,42 @@ class StudentAgent(Agent):
 
             key = self.move_key(m)
 
-            # 1. Immediate winning moves always go first.
+            #Immediate winning moves always go first
             if winner == player1:
                 priority = (4, 0, 0)
 
-            # 2. Moves that immediately lose go last.
+            # moves that immediately lose go last
             elif winner == player2:
                 priority = (0, 0, 0)
 
-            # 3. Transposition-table move.
+            #transposition-table move
             elif pastPositions_move is not None and m == pastPositions_move:
                 priority = (3, 0, 0)
 
             else:
-                # 4. Killer move priority.
+                #killer move priority
                 killer_rank = 0
 
                 if len(killers) > 0 and key == killers[0]:
                     killer_rank = 2
+
                 elif len(killers) > 1 and key == killers[1]:
                     killer_rank = 1
 
-                # 5. History score.
-                history = self.history_scores.get(
-                    (player1, key), 0
-                )
+                # history score.
+                history = self.history_scores.get((player1, key), 0)
 
-                # 6. Positional score.
+                # positional score.
                 if now < self.stop - 0.12:
-                    positional = self.quick_order_score(
-                        b, player1, player2
-                    )
+                    positional = self.quick_order_score(b, player1, player2)
+
                 else:
                     positional = 0
 
-                # Killer moves are prioritized over ordinary moves.
+                #killer moves are prioritized over ordinary moves.
                 if killer_rank > 0:
                     priority = (2, killer_rank, history)
+
                 else:
                     priority = (1, positional, history)
 
@@ -208,7 +204,6 @@ class StudentAgent(Agent):
         self.numPositions += 1 #increase positions visited
 
         #occasionally check clock and if we are out of time abandon search
-        #check time every 8 nodes instead of 64
         if (self.numPositions & 7) == 0 and time.perf_counter() >= self.stop:
             raise Timeout
 
@@ -236,7 +231,6 @@ class StudentAgent(Agent):
         pastPosMove = None #best past move found here
 
         #is the position already in the table
-        #move used position to the end
         entry = self.pastPostions.get(key)
         if entry is not None:
 
@@ -265,13 +259,12 @@ class StudentAgent(Agent):
         bestMove = None
         children = self.children(board, reserves, player1, player2, moves, pastPosMove, turn)
 
-        # Children are generated one at a time as the search needs them.
         for m, b, r, w in children:
-            #Check if any move immediately wins
+            #check if any move immediately wins
             if w == player1:
                 return WIN - (turn + 1)
 
-            # opponent immediately wins, lose immediately
+            #check if opponent immediately wins
             if w == player2:
                 val = -(WIN - (turn + 1))
 
@@ -285,36 +278,34 @@ class StudentAgent(Agent):
 
             alpha = max(alpha, val)
             if alpha >= beta:
-                # This move caused a beta cutoff, so remember it.
+                #move caused a beta cutoff -> remember it
                 key_move = self.move_key(m)
 
                 killers = self.killer_moves.setdefault(turn, [])
 
-                # Keep the two most recently successful killer moves.
+                #keep the two most recently successful killer moves
                 if key_move not in killers:
                     killers.insert(0, key_move)
 
                 self.killer_moves[turn] = killers[:2]
 
-                # Reward moves that cause cutoffs.
+                #rward moves that cause cutoffs
                 history_key = (player1, key_move)
 
-                self.history_scores[history_key] = min(
-                    1_000_000,
-                    self.history_scores.get(history_key, 0) + depth * depth
-                )
+                self.history_scores[history_key] = min(1_000_000, self.history_scores.get(history_key, 0) + depth * depth)
 
                 break
 
         # record what type of result this was for future use
         if bestScore <= original_alpha: #nothing beats alpha (upper bound)
             flag = 2
+
         elif bestScore >= original_beta: #we cutt off (lower bound)
             flag = 1
+
         else: #inside the window
             flag = 0
-        #Stop lookup table from running up memory
-        #keep deeper results and remove least recently used position if TT is full
+        #Stop lookup table from running up memory, keep deeper results and remove least recently used position if TT is full
         old = self.pastPostions.get(key)
         if old is None or depth >= old[0]:
             self.pastPostions[key] = (depth, flag, bestScore, bestMove)
@@ -374,10 +365,8 @@ class StudentAgent(Agent):
             return moves[0]
 
         #remove moves that let opponent win next turn if other moves exist
-        #check if opponent can win after each of our moves
-        #use at most 0.25 seconds for this check
         tactical_deadline = min(
-            time.perf_counter() + 0.25,
+            time.perf_counter() + 0.25, #use at most 0.25 seconds for this check
             self.stop - 0.15,
         )
 
@@ -402,12 +391,13 @@ class StudentAgent(Agent):
             else:
                 unknown.append(m)
 
-        # remove known losing moves if having other choices
-        # still search moves that we did not finish checking
+        # remove known losing moves if having other choices, still search moves that we did not finish checking
         if confirmed_safe:
             safe = confirmed_safe + unknown
+
         elif unknown:
             safe = unknown
+
         else:
             safe = known_losing
 
@@ -442,13 +432,7 @@ class StudentAgent(Agent):
                     b, r = self.after(board, reserves, player, m)
 
                     # negate opponent's evaluation
-                    val = -self.minimax(
-                        b, r,
-                        opponent, player,
-                        depth - 1,
-                        -beta, -alpha,
-                        turn + 1
-                    )
+                    val = -self.minimax(b, r, opponent, player, depth - 1, -beta, -alpha, turn + 1)
 
                     if val > cur_val:
                         cur_val = val
@@ -459,10 +443,10 @@ class StudentAgent(Agent):
             except Timeout:
                 finished_depth = False
 
-            # completed depth successfully
             # only use new result if all root moves are searched
             if not finished_depth:
                 break
+
             if cur_best is not None:
                 best_move = cur_best
                 prev_best = cur_best
@@ -475,8 +459,7 @@ class StudentAgent(Agent):
 
         return best_move
 
-    # HEURISTIC SECTION
-    # collect movable pieces for both players
+    # HEURISTIC SECTION - collect movable pieces for both players
     def get_movable_pieces(self, owners, sizes):
         movable = {1: [], 2: []}
 
@@ -580,8 +563,7 @@ class StudentAgent(Agent):
             their_movable_gap = self.get_max_movable(movable, opponent, (gap,))
             their_gap_size = max(their_reserve, their_movable_gap)
 
-            can_seal_gap = (their_gap_size > gap_size
-                            and their_gap_size >= max_attack_size)
+            can_seal_gap = (their_gap_size > gap_size and their_gap_size >= max_attack_size)
 
             defendable = can_cover_anchor or can_seal_gap
 
